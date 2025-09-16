@@ -1,3 +1,1049 @@
-from django.shortcuts import render
+# foodspots/views.py - COMPLETE WITH ALL VIEWSETS AND PERMISSIONS
+from rest_framework import viewsets, permissions, status, generics
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework.filters import SearchFilter, OrderingFilter
+from django.http import HttpResponse
+from django.db import models
+from django.contrib.auth import logout
+from oauth2_provider.models import AccessToken
 
-# Create your views here.
+from .models import *
+from .serializers import *
+# Import các permissions
+from .permissions import (
+    IsOwnerOrReadOnly, IsCustomerOrReadOnly, IsRestaurantOwnerOrReadOnly,
+    IsAdminUser, IsCustomer, IsRestaurantOwner, CanViewOwnOrders,
+    CanManageOwnRestaurant, CanRateDeliveredOrder, IsOwnerOfProfile,
+    CanManageCart
+)
+
+
+def index(request):
+    return HttpResponse("foodspots")
+
+
+# ============ CORE MODELS ============
+
+class RoleViewSet(viewsets.ReadOnlyModelViewSet):
+    """API cho Role - chỉ đọc"""
+    queryset = Role.objects.all()
+    serializer_class = RoleSerializer
+
+    def get_permissions(self):
+        return [permissions.AllowAny()]
+
+
+class OrderStatusViewSet(viewsets.ReadOnlyModelViewSet):
+    """API cho OrderStatus - chỉ đọc"""
+    queryset = OrderStatus.objects.all()
+    serializer_class = OrderStatusSerializer
+
+    def get_permissions(self):
+        return [permissions.AllowAny()]
+
+
+class UserViewSet(viewsets.ModelViewSet):
+    """API cho User Profile"""
+    queryset = User.objects.all()
+    serializer_class = UserProfileSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ['username', 'full_name', 'email']
+    ordering = ['-date_joined']
+
+    def get_permissions(self):
+        if self.action in ['list']:
+            # Chỉ admin mới xem list user
+            permission_classes = [IsAdminUser]
+        elif self.action in ['retrieve', 'update', 'partial_update']:
+            permission_classes = [IsOwnerOfProfile]
+        elif self.action == 'create':
+            # Ai cũng có thể tạo tài khoản
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [permissions.IsAuthenticated]
+
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        user = self.request.user
+
+        if not user.is_authenticated:
+            return User.objects.none()
+
+        # Admin xem tất cả
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return User.objects.all()
+
+        # User chỉ xem profile của mình
+        return User.objects.filter(id=user.id)
+
+    @action(detail=False, methods=['get', 'patch'])
+    def me(self, request):
+        """Endpoint để user xem/sửa profile của mình"""
+        if request.method == 'GET':
+            serializer = self.get_serializer(request.user)
+            return Response(serializer.data)
+
+        elif request.method == 'PATCH':
+            serializer = self.get_serializer(
+                request.user,
+                data=request.data,
+                partial=True
+            )
+            if serializer.is_valid():
+                serializer.save()
+                return Response(serializer.data)
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+# ============ RESTAURANT RELATED ============
+
+class RestaurantViewSet(viewsets.ModelViewSet):
+    """API cho Restaurant với phân quyền đầy đủ"""
+    queryset = Restaurant.objects.filter(is_active=True)
+    serializer_class = RestaurantSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ['name', 'description']
+    ordering = ['name']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            # Ai cũng có thể xem danh sách và chi tiết nhà hàng
+            permission_classes = [permissions.AllowAny]
+        elif self.action in ['create']:
+            # Chỉ restaurant owner mới tạo được nhà hàng
+            permission_classes = [IsRestaurantOwner]
+        elif self.action in ['update', 'partial_update', 'destroy']:
+            # Chỉ owner hoặc admin mới sửa/xóa được
+            permission_classes = [CanManageOwnRestaurant]
+        else:
+            permission_classes = [permissions.IsAuthenticated]
+
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        user = self.request.user
+
+        if not user.is_authenticated:
+            return Restaurant.objects.filter(is_active=True)
+
+        # Admin xem tất cả
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return Restaurant.objects.all()
+
+        # Restaurant owner chỉ xem nhà hàng của mình
+        if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+            return Restaurant.objects.filter(owner=user)
+
+        # Customer xem nhà hàng active
+        return Restaurant.objects.filter(is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(owner=self.request.user)
+
+    @action(detail=False, methods=['get'])
+    def my(self, request):
+        """Endpoint để restaurant owner lấy nhà hàng của mình"""
+        if not (hasattr(request.user, 'role') and
+                request.user.role and
+                request.user.role.name == 'RESTAURANT_OWNER'):
+            return Response(
+                {'error': 'Chỉ chủ nhà hàng mới có thể truy cập endpoint này'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        try:
+            restaurant = Restaurant.objects.get(owner=request.user)
+            serializer = self.get_serializer(restaurant)
+            return Response(serializer.data)
+        except Restaurant.DoesNotExist:
+            return Response(
+                {'error': 'Không tìm thấy nhà hàng'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+
+class BranchViewSet(viewsets.ModelViewSet):
+    """API cho Branch"""
+    queryset = Branch.objects.filter(is_open=True)
+    serializer_class = BranchSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['restaurant']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [CanManageOwnRestaurant]
+
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        user = self.request.user
+
+        if not user.is_authenticated:
+            return Branch.objects.filter(is_open=True)
+
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return Branch.objects.all()
+
+        if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+            return Branch.objects.filter(restaurant__owner=user)
+
+        return Branch.objects.filter(is_open=True)
+
+
+# ============ FOOD RELATED ============
+
+class FoodCategoryViewSet(viewsets.ModelViewSet):
+    """API cho Category - CRUD cho restaurant owner"""
+    queryset = FoodCategory.objects.all()
+    serializer_class = FoodCategorySerializer
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['restaurant', 'is_active']
+    search_fields = ['name', 'description']
+    ordering = ['display_order', 'name']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [IsRestaurantOwner]
+        return [permission() for permission in permission_classes]
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return FoodCategoryCreateUpdateSerializer
+        return FoodCategorySerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = FoodCategory.objects.all()
+
+        # *** FIXED *** - Hỗ trợ cả my_restaurant và my_categories parameter
+        my_restaurant = self.request.query_params.get('my_restaurant')
+        my_categories = self.request.query_params.get('my_categories')
+
+        if (my_restaurant == 'true' or my_categories == 'true') and user.is_authenticated:
+            if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+
+        # Chỉ hiển thị categories active cho public
+        if not user.is_authenticated or not hasattr(user, 'role') or not user.role or user.role.name == 'CUSTOMER':
+            return queryset.filter(is_active=True)
+
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, 'role') and self.request.user.role and self.request.user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+                serializer.save(restaurant=restaurant)
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể tạo danh mục")
+
+
+class FoodViewSet(viewsets.ModelViewSet):
+    """API cho Food - UPDATED để hỗ trợ đầy đủ restaurant owner"""
+    queryset = Food.objects.all().select_related('restaurant', 'category')
+    serializer_class = FoodSerializer
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['category', 'restaurant', 'is_available']
+    search_fields = ['name', 'description']
+    ordering = ['-created_at']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [IsRestaurantOwner]
+        return [permission() for permission in permission_classes]
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return FoodCreateUpdateSerializer
+        return FoodSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = Food.objects.select_related('restaurant', 'category')
+
+        # *** FIXED *** - Xử lý parameter my_restaurant cho restaurant owner
+        my_restaurant = self.request.query_params.get('my_restaurant')
+        if my_restaurant == 'true':
+            # Chỉ restaurant owner mới được dùng parameter này
+            if (user.is_authenticated and
+                    hasattr(user, 'role') and
+                    user.role and
+                    user.role.name == 'RESTAURANT_OWNER'):
+
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+            else:
+                return queryset.none()
+
+        # Logic cũ cho các trường hợp khác
+        if not user.is_authenticated:
+            return queryset.filter(is_available=True)
+
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return queryset.all()
+
+        if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+            # Nếu không có my_restaurant=true, trả về foods available của tất cả nhà hàng
+            return queryset.filter(is_available=True)
+
+        return queryset.filter(is_available=True)
+
+    def perform_create(self, serializer):
+        # Tự động set restaurant của owner hiện tại
+        if (hasattr(self.request.user, 'role') and
+                self.request.user.role and
+                self.request.user.role.name == 'RESTAURANT_OWNER'):
+
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+                serializer.save(restaurant=restaurant)
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể tạo món ăn")
+
+    @action(detail=True, methods=['get', 'post', 'patch'], url_path='customizations')
+    def customizations(self, request, pk=None):
+        """Quản lý customizations cho một món ăn cụ thể"""
+        try:
+            food = self.get_object()
+        except Food.DoesNotExist:
+            return Response({'error': 'Món ăn không tồn tại'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Kiểm tra quyền truy cập
+        if request.method in ['POST', 'PATCH']:
+            if not (hasattr(request.user, 'role') and
+                   request.user.role and
+                   request.user.role.name == 'RESTAURANT_OWNER'):
+                return Response({'error': 'Chỉ chủ nhà hàng mới có thể chỉnh sửa'},
+                              status=status.HTTP_403_FORBIDDEN)
+
+            # Kiểm tra xem user có sở hữu nhà hàng này không
+            try:
+                restaurant = Restaurant.objects.get(owner=request.user)
+                if food.restaurant != restaurant:
+                    return Response({'error': 'Bạn chỉ có thể chỉnh sửa món ăn của nhà hàng mình'},
+                                  status=status.HTTP_403_FORBIDDEN)
+            except Restaurant.DoesNotExist:
+                return Response({'error': 'Không tìm thấy nhà hàng của bạn'},
+                              status=status.HTTP_403_FORBIDDEN)
+
+        if request.method == 'GET':
+            # Lấy danh sách customizations đã gán cho món ăn
+            assignments = food.customization_assignments.select_related('customization').all()
+            serializer = FoodCustomizationAssignmentSerializer(assignments, many=True)
+            return Response(serializer.data)
+
+        elif request.method == 'POST':
+            # Gán customization mới cho món ăn
+            customization_id = request.data.get('customization_id')
+            is_required = request.data.get('is_required', False)
+
+            if not customization_id:
+                return Response({'error': 'customization_id là bắt buộc'},
+                              status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                customization = FoodCustomization.objects.get(
+                    id=customization_id,
+                    restaurant=food.restaurant
+                )
+            except FoodCustomization.DoesNotExist:
+                return Response({'error': 'Customization không tồn tại hoặc không thuộc nhà hàng này'},
+                              status=status.HTTP_400_BAD_REQUEST)
+
+            # Tạo hoặc cập nhật assignment
+            assignment, created = FoodCustomizationAssignment.objects.get_or_create(
+                food=food,
+                customization=customization,
+                defaults={'is_required': is_required}
+            )
+
+            if not created:
+                assignment.is_required = is_required
+                assignment.save()
+
+            serializer = FoodCustomizationAssignmentSerializer(assignment)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        elif request.method == 'PATCH':
+            # Cập nhật nhiều customizations cùng lúc
+            customizations_data = request.data.get('customizations', [])
+
+            if not isinstance(customizations_data, list):
+                return Response({'error': 'customizations phải là một array'},
+                              status=status.HTTP_400_BAD_REQUEST)
+
+            # Xóa tất cả assignments hiện tại
+            food.customization_assignments.all().delete()
+
+            # Tạo assignments mới
+            assignments = []
+            for custom_data in customizations_data:
+                customization_id = custom_data.get('customization_id')
+                is_required = custom_data.get('is_required', False)
+
+                if not customization_id:
+                    continue
+
+                try:
+                    customization = FoodCustomization.objects.get(
+                        id=customization_id,
+                        restaurant=food.restaurant
+                    )
+                    assignment = FoodCustomizationAssignment.objects.create(
+                        food=food,
+                        customization=customization,
+                        is_required=is_required
+                    )
+                    assignments.append(assignment)
+                except FoodCustomization.DoesNotExist:
+                    continue
+
+            serializer = FoodCustomizationAssignmentSerializer(assignments, many=True)
+            return Response(serializer.data)
+
+
+class FoodCustomizationViewSet(viewsets.ModelViewSet):
+    """API cho FoodCustomization - CRUD cho restaurant owner"""
+    queryset = FoodCustomization.objects.all().select_related('restaurant').prefetch_related('options')
+    serializer_class = FoodCustomizationSerializer
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['restaurant', 'customization_type', 'is_required', 'is_active']
+    search_fields = ['name', 'description']
+    ordering = ['display_order', 'name']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [IsRestaurantOwner]
+        return [permission() for permission in permission_classes]
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return FoodCustomizationCreateUpdateSerializer
+        return FoodCustomizationSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = FoodCustomization.objects.select_related('restaurant').prefetch_related('options')
+
+        # Lọc customizations của restaurant owner
+        my_customizations = self.request.query_params.get('my_customizations')
+        if my_customizations == 'true' and user.is_authenticated:
+            if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+
+        # Chỉ hiển thị customizations active cho public
+        if not user.is_authenticated or not hasattr(user, 'role') or not user.role or user.role.name == 'CUSTOMER':
+            return queryset.filter(is_active=True)
+
+        return queryset
+
+    def perform_create(self, serializer):
+        if hasattr(self.request.user, 'role') and self.request.user.role and self.request.user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+
+                # Kiểm tra trùng lặp trước khi save
+                name = serializer.validated_data.get('name')
+                if FoodCustomization.objects.filter(restaurant=restaurant, name=name).exists():
+                    raise serializers.ValidationError({
+                        'name': f'Tùy chỉnh "{name}" đã tồn tại trong nhà hàng của bạn'
+                    })
+
+                # Auto set restaurant from user - không cần gửi từ frontend
+                serializer.validated_data.pop('restaurant', None)
+                serializer.save(restaurant=restaurant)
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể tạo tùy chỉnh")
+
+    def perform_update(self, serializer):
+        if hasattr(self.request.user, 'role') and self.request.user.role and self.request.user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+
+                # Kiểm tra ownership
+                if serializer.instance.restaurant != restaurant:
+                    raise serializers.ValidationError("Bạn chỉ có thể chỉnh sửa tùy chỉnh của nhà hàng mình")
+
+                # Kiểm tra trùng lặp name nếu có thay đổi
+                name = serializer.validated_data.get('name')
+                if name and name != serializer.instance.name:
+                    if FoodCustomization.objects.filter(restaurant=restaurant, name=name).exists():
+                        raise serializers.ValidationError({
+                            'name': f'Tùy chỉnh "{name}" đã tồn tại trong nhà hàng của bạn'
+                        })
+
+                serializer.save()
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể chỉnh sửa tùy chỉnh")
+
+
+class CustomizationOptionViewSet(viewsets.ModelViewSet):
+    """API cho CustomizationOption - CRUD cho restaurant owner"""
+    queryset = CustomizationOption.objects.all().select_related('customization')
+    serializer_class = CustomizationOptionSerializer
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['customization', 'is_available']
+    search_fields = ['name']
+    ordering = ['display_order', 'name']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [IsRestaurantOwner]
+        return [permission() for permission in permission_classes]
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return CustomizationOptionCreateUpdateSerializer
+        return CustomizationOptionSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = CustomizationOption.objects.select_related('customization', 'customization__restaurant')
+
+        # Lọc options của restaurant owner
+        my_options = self.request.query_params.get('my_options')
+        if my_options == 'true' and user.is_authenticated:
+            if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(customization__restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+
+        # Chỉ hiển thị options available cho public
+        if not user.is_authenticated or not hasattr(user, 'role') or not user.role or user.role.name == 'CUSTOMER':
+            return queryset.filter(is_available=True, customization__is_active=True)
+
+        return queryset
+
+    def perform_create(self, serializer):
+        customization = serializer.validated_data.get('customization')
+        if hasattr(self.request.user, 'role') and self.request.user.role and self.request.user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+                if customization.restaurant != restaurant:
+                    raise serializers.ValidationError("Bạn chỉ có thể thêm lựa chọn cho tùy chỉnh của nhà hàng mình")
+                serializer.save()
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể tạo lựa chọn tùy chỉnh")
+
+
+class BranchFoodViewSet(viewsets.ModelViewSet):
+    """API cho BranchFood - quản lý món ăn theo chi nhánh"""
+    queryset = BranchFood.objects.all().select_related('branch', 'food', 'branch__restaurant', 'food__restaurant')
+    serializer_class = BranchFoodSerializer
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_fields = ['branch', 'food', 'is_available']
+    ordering = ['-created_at']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [permissions.AllowAny]
+        else:
+            permission_classes = [IsRestaurantOwner]
+        return [permission() for permission in permission_classes]
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return BranchFoodCreateUpdateSerializer
+        return BranchFoodSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = BranchFood.objects.select_related('branch', 'food', 'branch__restaurant', 'food__restaurant')
+
+        # Lọc branch foods của restaurant owner
+        my_branch_foods = self.request.query_params.get('my_branch_foods')
+        if my_branch_foods == 'true' and user.is_authenticated:
+            if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(branch__restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+
+        # Lọc theo branch cho public
+        branch_id = self.request.query_params.get('branch')
+        if branch_id and not user.is_authenticated:
+            return queryset.filter(branch_id=branch_id, is_available=True, food__is_available=True)
+
+        return queryset
+
+    def perform_create(self, serializer):
+        branch = serializer.validated_data.get('branch')
+        if hasattr(self.request.user, 'role') and self.request.user.role and self.request.user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=self.request.user)
+                if branch.restaurant != restaurant:
+                    raise serializers.ValidationError("Bạn chỉ có thể gán món ăn cho chi nhánh của nhà hàng mình")
+                serializer.save()
+            except Restaurant.DoesNotExist:
+                raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
+        else:
+            raise serializers.ValidationError("Chỉ chủ nhà hàng mới có thể gán món ăn cho chi nhánh")
+
+    @action(detail=False, methods=['post'], permission_classes=[IsRestaurantOwner])
+    def bulk_assign(self, request):
+        """Bulk assign foods to branch"""
+        branch_id = request.data.get('branch')
+        foods_data = request.data.get('foods', [])
+
+        if not branch_id or not foods_data:
+            return Response({'error': 'Cần có branch và foods'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            restaurant = Restaurant.objects.get(owner=request.user)
+            branch = Branch.objects.get(id=branch_id, restaurant=restaurant)
+        except (Restaurant.DoesNotExist, Branch.DoesNotExist):
+            return Response({'error': 'Chi nhánh không tồn tại hoặc không thuộc nhà hàng của bạn'},
+                          status=status.HTTP_400_BAD_REQUEST)
+
+        created_assignments = []
+        for food_data in foods_data:
+            food_id = food_data.get('food')
+            is_available = food_data.get('is_available', True)
+
+            try:
+                food = Food.objects.get(id=food_id, restaurant=restaurant)
+                branch_food, created = BranchFood.objects.get_or_create(
+                    branch=branch,
+                    food=food,
+                    defaults={'is_available': is_available}
+                )
+                if not created:
+                    branch_food.is_available = is_available
+                    branch_food.save()
+
+                created_assignments.append(BranchFoodSerializer(branch_food).data)
+            except Food.DoesNotExist:
+                continue
+
+        return Response({
+            'message': f'Đã gán {len(created_assignments)} món ăn cho chi nhánh',
+            'assignments': created_assignments
+        }, status=status.HTTP_201_CREATED)
+
+
+# ============ CART RELATED ============
+
+class CartViewSet(viewsets.ModelViewSet):
+    """API cho Cart - chỉ customer"""
+    serializer_class = CartSerializer
+
+    def get_permissions(self):
+        return [CanManageCart()]
+
+    def get_queryset(self):
+        return Cart.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class SubCartViewSet(viewsets.ModelViewSet):
+    """API cho SubCart"""
+    serializer_class = SubCartSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['restaurant']
+
+    def get_permissions(self):
+        return [CanManageCart()]
+
+    def get_queryset(self):
+        return SubCart.objects.filter(cart__user=self.request.user).select_related('restaurant')
+
+
+class SubCartItemViewSet(viewsets.ModelViewSet):
+    """API cho SubCartItem"""
+    serializer_class = SubCartItemSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['food', 'subcart']
+
+    def get_permissions(self):
+        return [CanManageCart()]
+
+    def get_queryset(self):
+        return SubCartItem.objects.filter(subcart__cart__user=self.request.user)
+
+
+class CustomerChoiceFoodCustomizationViewSet(viewsets.ModelViewSet):
+    """API cho CustomerChoice"""
+    serializer_class = CustomerChoiceSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['subcart_item', 'order_detail', 'customization_option']
+
+    def get_permissions(self):
+        return [IsCustomerOrReadOnly()]
+
+    def get_queryset(self):
+        # Chỉ cho phép user xem choices của mình
+        return CustomerChoiceFoodCustomization.objects.filter(
+            models.Q(subcart_item__subcart__cart__user=self.request.user) |
+            models.Q(order_detail__order__customer=self.request.user)
+        ).select_related('customization_option', 'subcart_item', 'order_detail')
+
+
+# ============ ORDER RELATED ============
+
+class OrderViewSet(viewsets.ModelViewSet):
+    """API cho Order - FIXED để hỗ trợ restaurant owner"""
+    serializer_class = OrderSerializer
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_fields = ['status', 'payment_method']
+    ordering = ['-created_at']
+
+    def filter_queryset(self, queryset):
+        """Custom filter để xử lý multiple status values"""
+        queryset = super().filter_queryset(queryset)
+
+        # Xử lý multiple status values
+        status_values = self.request.query_params.getlist('status')
+        if status_values:
+            queryset = queryset.filter(status__in=status_values)
+
+        return queryset
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            permission_classes = [CanViewOwnOrders]
+        elif self.action == 'create':
+            permission_classes = [IsCustomer]
+        elif self.action in ['update', 'partial_update']:
+            # Restaurant owner có thể cập nhật trạng thái đơn hàng
+            permission_classes = [CanViewOwnOrders]
+        else:
+            permission_classes = [permissions.IsAuthenticated]
+
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = Order.objects.all()
+
+        # *** FIXED *** - Xử lý parameter my_restaurant cho restaurant owner
+        my_restaurant = self.request.query_params.get('my_restaurant')
+        if my_restaurant == 'true':
+            # Chỉ restaurant owner mới được dùng parameter này
+            if (user.is_authenticated and
+                    hasattr(user, 'role') and
+                    user.role and
+                    user.role.name == 'RESTAURANT_OWNER'):
+
+                try:
+                    restaurant = Restaurant.objects.get(owner=user)
+                    return queryset.filter(restaurant=restaurant)
+                except Restaurant.DoesNotExist:
+                    return queryset.none()
+            else:
+                return queryset.none()
+
+        # Logic cũ cho các trường hợp khác
+        # Admin xem tất cả đơn hàng
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return queryset
+
+        # Customer xem đơn hàng của mình
+        if hasattr(user, 'role') and user.role and user.role.name == 'CUSTOMER':
+            return queryset.filter(customer=user)
+
+        # Restaurant owner xem đơn hàng của nhà hàng mình
+        if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+            try:
+                restaurant = Restaurant.objects.get(owner=user)
+                return queryset.filter(restaurant=restaurant)
+            except Restaurant.DoesNotExist:
+                return queryset.none()
+
+        return queryset.none()
+
+    def perform_create(self, serializer):
+        serializer.save(customer=self.request.user)
+
+    @action(detail=False, methods=['get'])
+    def statistics(self, request):
+        """Thống kê đơn hàng cho restaurant owner"""
+        if not (hasattr(request.user, 'role') and
+                request.user.role and
+                request.user.role.name == 'RESTAURANT_OWNER'):
+            return Response(
+                {'error': 'Chỉ chủ nhà hàng mới có thể xem thống kê'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        try:
+            restaurant = Restaurant.objects.get(owner=request.user)
+            orders = Order.objects.filter(restaurant=restaurant)
+
+            # Lấy parameters để filter theo ngày
+            date = request.query_params.get('date')
+            start_date = request.query_params.get('start_date')
+            end_date = request.query_params.get('end_date')
+
+            if date:
+                orders = orders.filter(created_at__date=date)
+            elif start_date and end_date:
+                orders = orders.filter(created_at__date__range=[start_date, end_date])
+
+            total_orders = orders.count()
+            total_revenue = orders.aggregate(
+                total=models.Sum('total_amount')
+            )['total'] or 0
+
+            return Response({
+                'total_orders': total_orders,
+                'total_revenue': float(total_revenue),
+                'date_range': {
+                    'date': date,
+                    'start_date': start_date,
+                    'end_date': end_date
+                }
+            })
+
+        except Restaurant.DoesNotExist:
+            return Response(
+                {'error': 'Không tìm thấy nhà hàng'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+    @action(detail=False, methods=['get'])
+    def revenue(self, request):
+        """Thống kê doanh thu cho restaurant owner"""
+        if not (hasattr(request.user, 'role') and
+                request.user.role and
+                request.user.role.name == 'RESTAURANT_OWNER'):
+            return Response(
+                {'error': 'Chỉ chủ nhà hàng mới có thể xem thống kê doanh thu'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        try:
+            restaurant = Restaurant.objects.get(owner=request.user)
+            orders = Order.objects.filter(
+                restaurant=restaurant,
+                status__name='DELIVERED'  # Chỉ tính đơn hàng đã giao
+            )
+
+            # Lấy parameters để filter theo ngày
+            start_date = request.query_params.get('start_date')
+            end_date = request.query_params.get('end_date')
+
+            if start_date and end_date:
+                orders = orders.filter(created_at__date__range=[start_date, end_date])
+
+            total_revenue = orders.aggregate(
+                total=models.Sum('total_amount')
+            )['total'] or 0
+
+            return Response({
+                'total_revenue': float(total_revenue),
+                'period': {
+                    'start_date': start_date,
+                    'end_date': end_date
+                }
+            })
+
+        except Restaurant.DoesNotExist:
+            return Response(
+                {'error': 'Không tìm thấy nhà hàng'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+    @action(detail=True, methods=['patch'])
+    def update_status(self, request, pk=None):
+        """Restaurant owner cập nhật trạng thái đơn hàng"""
+        order = self.get_object()
+
+        # Kiểm tra quyền
+        if not (hasattr(request.user, 'role') and
+                request.user.role and
+                request.user.role.name == 'RESTAURANT_OWNER'):
+            return Response(
+                {'error': 'Chỉ chủ nhà hàng mới có thể cập nhật trạng thái'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        # Kiểm tra xem có phải đơn hàng của nhà hàng mình không
+        if order.restaurant.owner != request.user:
+            return Response(
+                {'error': 'Bạn không có quyền cập nhật đơn hàng này'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        new_status = request.data.get('status')
+        if new_status:
+            try:
+                order_status = OrderStatus.objects.get(name=new_status)
+                order.status = order_status
+                order.save()
+
+                serializer = self.get_serializer(order)
+                return Response(serializer.data)
+            except OrderStatus.DoesNotExist:
+                return Response(
+                    {'error': 'Trạng thái không hợp lệ'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        return Response(
+            {'error': 'Vui lòng cung cấp trạng thái mới'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+
+class OrderDetailViewSet(viewsets.ReadOnlyModelViewSet):
+    """API cho OrderDetail"""
+    serializer_class = OrderDetailSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['order']
+
+    def get_permissions(self):
+        return [CanViewOwnOrders()]
+
+    def get_queryset(self):
+        user = self.request.user
+
+        if user.is_staff or (hasattr(user, 'role') and user.role and user.role.name == 'ADMIN'):
+            return OrderDetail.objects.all().select_related('order').prefetch_related('customization_choices')
+
+        if hasattr(user, 'role') and user.role and user.role.name == 'CUSTOMER':
+            return OrderDetail.objects.filter(
+                order__customer=user
+            ).select_related('order').prefetch_related('customization_choices')
+
+        if hasattr(user, 'role') and user.role and user.role.name == 'RESTAURANT_OWNER':
+            return OrderDetail.objects.filter(
+                order__restaurant__owner=user
+            ).select_related('order').prefetch_related('customization_choices')
+
+        return OrderDetail.objects.none()
+
+
+# ============ RATING & DELIVERY ============
+
+class FoodRatingViewSet(viewsets.ModelViewSet):
+    """API cho Rating"""
+    serializer_class = FoodRatingSerializer
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['rating', 'food_name']
+    search_fields = ['food_name', 'comment']
+    ordering = ['-created_at']
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            # Ai cũng có thể xem rating
+            permission_classes = [permissions.AllowAny]
+        else:
+            # Chỉ customer mới có thể tạo/sửa rating
+            permission_classes = [CanRateDeliveredOrder]
+
+        return [permission() for permission in permission_classes]
+
+    def get_queryset(self):
+        if self.action in ['list', 'retrieve']:
+            # Ai cũng có thể xem rating
+            return FoodRating.objects.all()
+        else:
+            # Chỉ customer xem rating của mình khi create/update
+            return FoodRating.objects.filter(customer=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(customer=self.request.user)
+
+
+class DeliveryInformationViewSet(viewsets.ModelViewSet):
+    """API cho DeliveryInformation"""
+    serializer_class = DeliveryInformationSerializer
+
+    def get_permissions(self):
+        return [IsCustomerOrReadOnly()]
+
+    def get_queryset(self):
+        return DeliveryInformation.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        # Nếu là default, cập nhật các địa chỉ khác
+        if serializer.validated_data.get('is_default', False):
+            DeliveryInformation.objects.filter(user=self.request.user).update(is_default=False)
+        serializer.save(user=self.request.user)
+
+
+# ============ AUTHENTICATION VIEWS ============
+
+class UserRegistrationView(generics.CreateAPIView):
+    """API for user registration using OAuth2"""
+    queryset = User.objects.all()
+    serializer_class = UserRegistrationSerializer
+    permission_classes = [permissions.AllowAny]
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+
+        return Response({
+            'message': 'User created successfully',
+            'user_id': user.id,
+            'username': user.username,
+            'email': user.email
+        }, status=status.HTTP_201_CREATED)
+
+
+class UserLogoutView(APIView):
+    """API for user logout using OAuth2"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        try:
+            # Get the access token from the request
+            token = request.auth
+            if token and hasattr(token, 'token'):
+                # Delete the access token
+                AccessToken.objects.filter(token=token.token).delete()
+
+            # Django logout
+            logout(request)
+
+            return Response({
+                'message': 'Successfully logged out'
+            }, status=status.HTTP_200_OK)
+
+        except Exception as e:
+            return Response({
+                'error': 'Logout failed',
+                'detail': str(e)
+            }, status=status.HTTP_400_BAD_REQUEST)
