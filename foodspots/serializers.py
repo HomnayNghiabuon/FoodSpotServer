@@ -126,17 +126,16 @@ class FoodCustomizationSerializer(serializers.ModelSerializer):
         return obj.options.filter(is_available=True).count()
 
 class FoodCustomizationCreateUpdateSerializer(serializers.ModelSerializer):
+    # Thêm read_only=True để không yêu cầu từ frontend
+    restaurant = serializers.PrimaryKeyRelatedField(read_only=True)
+
     class Meta:
         model = FoodCustomization
-        fields = ('name', 'description', 'customization_type', 'is_required',
+        fields = ('id', 'name', 'description', 'customization_type', 'is_required',
                   'display_order', 'is_active', 'restaurant')
 
     def validate(self, attrs):
-        request = self.context.get('request')
-        if request and hasattr(request, 'user'):
-            restaurant = attrs.get('restaurant')
-            if restaurant and restaurant.owner != request.user:
-                raise serializers.ValidationError("Bạn không có quyền tạo tùy chỉnh cho nhà hàng này")
+        # Bỏ validation restaurant vì đã tự động gán trong perform_create
         return attrs
 
 class RestaurantSerializer(serializers.ModelSerializer):

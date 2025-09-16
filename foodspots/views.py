@@ -273,6 +273,31 @@ class FoodViewSet(viewsets.ModelViewSet):
             return FoodCreateUpdateSerializer
         return FoodSerializer
 
+    def filter_queryset(self, queryset):
+        """Custom filter để xử lý category filter an toàn"""
+        # Lấy category parameter từ request
+        category_param = self.request.query_params.get('category')
+
+        if category_param:
+            try:
+                # Kiểm tra category_param có phải là số nguyên hợp lệ không
+                category_id = int(category_param)
+                # Kiểm tra category có tồn tại không
+                if FoodCategory.objects.filter(id=category_id).exists():
+                    queryset = queryset.filter(category_id=category_id)
+                # Nếu category không tồn tại, bỏ qua filter (không lỗi)
+            except (ValueError, TypeError):
+                # Nếu category_param không phải số, bỏ qua filter
+                pass
+
+        # Áp dụng các filter khác (loại bỏ category khỏi filterset_fields tạm thời)
+        original_filterset_fields = self.filterset_fields
+        self.filterset_fields = ['restaurant', 'is_available']
+        queryset = super().filter_queryset(queryset)
+        self.filterset_fields = original_filterset_fields
+
+        return queryset
+
     def get_queryset(self):
         user = self.request.user
         queryset = Food.objects.select_related('restaurant', 'category')
