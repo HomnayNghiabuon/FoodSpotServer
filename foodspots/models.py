@@ -141,6 +141,7 @@ class CustomizationOption(models.Model):
 
     class Meta:
         ordering = ['display_order', 'name']
+        unique_together = ['customization', 'name']
 
     def __str__(self):
         return f"{self.customization.name} - {self.name}"
@@ -256,6 +257,13 @@ class Order(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['restaurant', 'created_at']),
+            models.Index(fields=['restaurant', 'status']),
+            models.Index(fields=['customer', 'created_at']),
+            models.Index(fields=['status', 'created_at']),
+            models.Index(fields=['created_at']),
+        ]
 
     def __str__(self):
         return f"Đơn hàng {self.order_code}"
@@ -269,6 +277,12 @@ class OrderDetail(models.Model):
     customizations = models.TextField(blank=True)
     note = models.TextField(blank=True)
     subtotal = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['order', 'food_name']),
+            models.Index(fields=['food_name']),
+        ]
 
     def __str__(self):
         return f"{self.food_name} x{self.quantity}"

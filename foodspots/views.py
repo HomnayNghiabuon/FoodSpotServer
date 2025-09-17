@@ -9,9 +9,16 @@ from django.http import HttpResponse
 from django.db import models
 from django.contrib.auth import logout
 from oauth2_provider.models import AccessToken
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import cache_page
+from django.http import HttpResponse
+import csv
+import json
+from datetime import datetime
 
 from .models import *
 from .serializers import *
+from .statistics import RestaurantStatistics
 # Import các permissions
 from .permissions import (
     IsOwnerOrReadOnly, IsCustomerOrReadOnly, IsRestaurantOwnerOrReadOnly,
@@ -581,6 +588,14 @@ class CustomizationOptionViewSet(viewsets.ModelViewSet):
                 restaurant = Restaurant.objects.get(owner=self.request.user)
                 if customization.restaurant != restaurant:
                     raise serializers.ValidationError("Bạn chỉ có thể thêm lựa chọn cho tùy chỉnh của nhà hàng mình")
+
+                # Check for duplicate before saving
+                name = serializer.validated_data.get('name')
+                if CustomizationOption.objects.filter(customization=customization, name=name).exists():
+                    raise serializers.ValidationError({
+                        'name': f'Lựa chọn "{name}" đã tồn tại trong tùy chỉnh này'
+                    })
+
                 serializer.save()
             except Restaurant.DoesNotExist:
                 raise serializers.ValidationError("Không tìm thấy nhà hàng của bạn")
@@ -819,94 +834,462 @@ class OrderViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(customer=self.request.user)
 
-    @action(detail=False, methods=['get'])
-    def statistics(self, request):
-        """Thống kê đơn hàng cho restaurant owner"""
+    def _check_restaurant_owner_permission(self, request):
+        """Helper method to check restaurant owner permission"""
         if not (hasattr(request.user, 'role') and
                 request.user.role and
                 request.user.role.name == 'RESTAURANT_OWNER'):
-            return Response(
+            return False, Response(
                 {'error': 'Chỉ chủ nhà hàng mới có thể xem thống kê'},
                 status=status.HTTP_403_FORBIDDEN
             )
+        return True, None
 
+    def _get_restaurant_or_error(self, request):
+        """Helper method to get restaurant or return error"""
         try:
-            restaurant = Restaurant.objects.get(owner=request.user)
-            orders = Order.objects.filter(restaurant=restaurant)
-
-            # Lấy parameters để filter theo ngày
-            date = request.query_params.get('date')
-            start_date = request.query_params.get('start_date')
-            end_date = request.query_params.get('end_date')
-
-            if date:
-                orders = orders.filter(created_at__date=date)
-            elif start_date and end_date:
-                orders = orders.filter(created_at__date__range=[start_date, end_date])
-
-            total_orders = orders.count()
-            total_revenue = orders.aggregate(
-                total=models.Sum('total_amount')
-            )['total'] or 0
-
-            return Response({
-                'total_orders': total_orders,
-                'total_revenue': float(total_revenue),
-                'date_range': {
-                    'date': date,
-                    'start_date': start_date,
-                    'end_date': end_date
-                }
-            })
-
+            return Restaurant.objects.get(owner=request.user), None
         except Restaurant.DoesNotExist:
-            return Response(
+            return None, Response(
                 {'error': 'Không tìm thấy nhà hàng'},
                 status=status.HTTP_404_NOT_FOUND
             )
 
     @action(detail=False, methods=['get'])
-    def revenue(self, request):
-        """Thống kê doanh thu cho restaurant owner"""
-        if not (hasattr(request.user, 'role') and
-                request.user.role and
-                request.user.role.name == 'RESTAURANT_OWNER'):
-            return Response(
-                {'error': 'Chỉ chủ nhà hàng mới có thể xem thống kê doanh thu'},
-                status=status.HTTP_403_FORBIDDEN
-            )
+    @method_decorator(cache_page(60 * 5))  # Cache for 5 minutes
+    def overview_statistics(self, request):
+        """Thống kê tổng quan cho restaurant owner - Dashboard chính"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
 
         try:
-            restaurant = Restaurant.objects.get(owner=request.user)
-            orders = Order.objects.filter(
-                restaurant=restaurant,
-                status__name='DELIVERED'  # Chỉ tính đơn hàng đã giao
+            data = stats_service.get_overview_stats(
+                period_type=period_type,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
             )
-
-            # Lấy parameters để filter theo ngày
-            start_date = request.query_params.get('start_date')
-            end_date = request.query_params.get('end_date')
-
-            if start_date and end_date:
-                orders = orders.filter(created_at__date__range=[start_date, end_date])
-
-            total_revenue = orders.aggregate(
-                total=models.Sum('total_amount')
-            )['total'] or 0
-
-            return Response({
-                'total_revenue': float(total_revenue),
-                'period': {
-                    'start_date': start_date,
-                    'end_date': end_date
-                }
-            })
-
-        except Restaurant.DoesNotExist:
+            return Response(data)
+        except Exception as e:
             return Response(
-                {'error': 'Không tìm thấy nhà hàng'},
-                status=status.HTTP_404_NOT_FOUND
+                {'error': f'Lỗi khi tính toán thống kê: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    @action(detail=False, methods=['get'])
+    @method_decorator(cache_page(60 * 10))  # Cache for 10 minutes
+    def revenue_analytics(self, request):
+        """Phân tích doanh thu chi tiết với biểu đồ thời gian"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        group_by = request.query_params.get('group_by', 'day')  # day, week, month
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        try:
+            data = stats_service.get_revenue_analytics(
+                period_type=period_type,
+                group_by=group_by,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
+            )
+            return Response(data)
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi phân tích doanh thu: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'])
+    @method_decorator(cache_page(60 * 15))  # Cache for 15 minutes
+    def food_analytics(self, request):
+        """Phân tích hiệu suất món ăn - Top bán chạy, ít bán"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        try:
+            data = stats_service.get_food_analytics(
+                period_type=period_type,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
+            )
+            return Response(data)
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi phân tích món ăn: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'])
+    @method_decorator(cache_page(60 * 10))  # Cache for 10 minutes
+    def customer_analytics(self, request):
+        """Phân tích hành vi khách hàng - Khách mới, khách quen, VIP"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        try:
+            data = stats_service.get_customer_analytics(
+                period_type=period_type,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
+            )
+            return Response(data)
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi phân tích khách hàng: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'])
+    @method_decorator(cache_page(60 * 15))  # Cache for 15 minutes
+    def operational_analytics(self, request):
+        """Phân tích hoạt động - Giờ cao điểm, tỷ lệ hủy, hiệu suất"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        try:
+            data = stats_service.get_operational_analytics(
+                period_type=period_type,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
+            )
+            return Response(data)
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi phân tích hoạt động: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'])
+    @method_decorator(cache_page(60 * 30))  # Cache for 30 minutes
+    def financial_summary(self, request):
+        """Báo cáo tài chính tổng hợp - Doanh thu, chi phí, lợi nhuận"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        # Get query parameters
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        try:
+            data = stats_service.get_financial_summary(
+                period_type=period_type,
+                date_param=date_param,
+                start_date=start_date,
+                end_date=end_date
+            )
+            return Response(data)
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi tạo báo cáo tài chính: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'])
+    def export_report(self, request):
+        """Xuất báo cáo thống kê ra file CSV hoặc JSON"""
+        has_permission, error_response = self._check_restaurant_owner_permission(request)
+        if not has_permission:
+            return error_response
+
+        restaurant, error_response = self._get_restaurant_or_error(request)
+        if error_response:
+            return error_response
+
+        # Get query parameters
+        report_type = request.query_params.get('report_type', 'overview')  # overview, revenue, food, customer, operational
+        format_type = request.query_params.get('format', 'json')  # json, csv
+        period_type = request.query_params.get('period_type', 'last_30_days')
+        date_param = request.query_params.get('date')
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+
+        stats_service = RestaurantStatistics(restaurant)
+
+        try:
+            # Get data based on report type
+            if report_type == 'overview':
+                data = stats_service.get_overview_stats(
+                    period_type=period_type,
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            elif report_type == 'revenue':
+                data = stats_service.get_revenue_analytics(
+                    period_type=period_type,
+                    group_by=request.query_params.get('group_by', 'day'),
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            elif report_type == 'food':
+                data = stats_service.get_food_analytics(
+                    period_type=period_type,
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            elif report_type == 'customer':
+                data = stats_service.get_customer_analytics(
+                    period_type=period_type,
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            elif report_type == 'operational':
+                data = stats_service.get_operational_analytics(
+                    period_type=period_type,
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            elif report_type == 'financial':
+                data = stats_service.get_financial_summary(
+                    period_type=period_type,
+                    date_param=date_param,
+                    start_date=start_date,
+                    end_date=end_date
+                )
+            else:
+                return Response(
+                    {'error': 'Loại báo cáo không hợp lệ'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # Generate filename
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            filename = f'{restaurant.name}_{report_type}_report_{timestamp}'
+
+            if format_type == 'csv':
+                return self._export_to_csv(data, filename, report_type)
+            else:
+                return self._export_to_json(data, filename)
+
+        except Exception as e:
+            return Response(
+                {'error': f'Lỗi khi xuất báo cáo: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    def _export_to_json(self, data, filename):
+        """Export data to JSON format"""
+        response = HttpResponse(content_type='application/json')
+        response['Content-Disposition'] = f'attachment; filename="{filename}.json"'
+
+        # Add metadata
+        export_data = {
+            'export_info': {
+                'exported_at': datetime.now().isoformat(),
+                'filename': filename,
+                'format': 'json'
+            },
+            'data': data
+        }
+
+        response.write(json.dumps(export_data, ensure_ascii=False, indent=2))
+        return response
+
+    def _export_to_csv(self, data, filename, report_type):
+        """Export data to CSV format"""
+        response = HttpResponse(content_type='text/csv')
+        response['Content-Disposition'] = f'attachment; filename="{filename}.csv"'
+
+        writer = csv.writer(response)
+
+        # Write different CSV formats based on report type
+        if report_type == 'overview':
+            self._write_overview_csv(writer, data)
+        elif report_type == 'revenue':
+            self._write_revenue_csv(writer, data)
+        elif report_type == 'food':
+            self._write_food_csv(writer, data)
+        elif report_type == 'customer':
+            self._write_customer_csv(writer, data)
+        elif report_type == 'operational':
+            self._write_operational_csv(writer, data)
+        elif report_type == 'financial':
+            self._write_financial_csv(writer, data)
+
+        return response
+
+    def _write_overview_csv(self, writer, data):
+        """Write overview data to CSV"""
+        # Header
+        writer.writerow(['Báo cáo tổng quan'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Overview metrics
+        writer.writerow(['Chỉ số', 'Giá trị'])
+        overview = data['overview']
+        writer.writerow(['Tổng đơn hàng', overview['total_orders']])
+        writer.writerow(['Đơn đã giao', overview['delivered_orders']])
+        writer.writerow(['Tổng doanh thu', f"{overview['total_revenue']:,.0f} VND"])
+        writer.writerow(['Giá trị đơn hàng trung bình', f"{overview['avg_order_value']:,.0f} VND"])
+        writer.writerow(['Khách hàng duy nhất', overview['unique_customers']])
+        writer.writerow(['Tỷ lệ hoàn thành', f"{overview['completion_rate']}%"])
+        writer.writerow(['Tăng trưởng doanh thu', f"{overview['revenue_growth']}%"])
+        writer.writerow(['Tăng trưởng đơn hàng', f"{overview['orders_growth']}%"])
+
+    def _write_revenue_csv(self, writer, data):
+        """Write revenue analytics data to CSV"""
+        writer.writerow(['Phân tích doanh thu'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Time series data
+        writer.writerow(['Dữ liệu theo thời gian'])
+        writer.writerow(['Ngày', 'Doanh thu', 'Số đơn hàng', 'Giá trị TB/đơn'])
+        for item in data['time_series']:
+            writer.writerow([
+                item['period'],
+                f"{item['revenue']:,.0f}",
+                item['orders_count'],
+                f"{item['avg_order_value']:,.0f}"
+            ])
+
+    def _write_food_csv(self, writer, data):
+        """Write food analytics data to CSV"""
+        writer.writerow(['Phân tích món ăn'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Top foods
+        writer.writerow(['Top món bán chạy'])
+        writer.writerow(['Tên món', 'Số lượng bán', 'Doanh thu', 'Số đơn hàng'])
+        for item in data['top_foods']:
+            writer.writerow([
+                item['food_name'],
+                item['total_quantity'],
+                f"{item['total_revenue']:,.0f}",
+                item['order_count']
+            ])
+
+    def _write_customer_csv(self, writer, data):
+        """Write customer analytics data to CSV"""
+        writer.writerow(['Phân tích khách hàng'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Customer segmentation
+        seg = data['customer_segmentation']
+        writer.writerow(['Phân khúc khách hàng'])
+        writer.writerow(['Khách mới', seg['new_customers']])
+        writer.writerow(['Khách quen', seg['returning_customers']])
+        writer.writerow(['Khách VIP', seg['vip_customers']])
+
+    def _write_operational_csv(self, writer, data):
+        """Write operational analytics data to CSV"""
+        writer.writerow(['Phân tích hoạt động'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Efficiency metrics
+        eff = data['efficiency_metrics']
+        writer.writerow(['Chỉ số hiệu suất'])
+        writer.writerow(['Tỷ lệ hủy đơn', f"{eff['cancellation_rate']}%"])
+        writer.writerow(['Tỷ lệ hoàn thành', f"{eff['completion_rate']}%"])
+
+    def _write_financial_csv(self, writer, data):
+        """Write financial summary data to CSV"""
+        writer.writerow(['Báo cáo tài chính'])
+        writer.writerow(['Thời gian', data['period']['start_date'], 'đến', data['period']['end_date']])
+        writer.writerow([])
+
+        # Financial summary
+        fin = data['financial_summary']
+        writer.writerow(['Chỉ số tài chính', 'Giá trị'])
+        writer.writerow(['Tổng doanh thu', f"{fin['total_revenue']:,.0f} VND"])
+        writer.writerow(['Doanh thu món ăn', f"{fin['food_revenue']:,.0f} VND"])
+        writer.writerow(['Doanh thu giao hàng', f"{fin['delivery_revenue']:,.0f} VND"])
+
+    # Legacy endpoints for backward compatibility
+    @action(detail=False, methods=['get'])
+    def statistics(self, request):
+        """Legacy endpoint - chuyển hướng đến overview_statistics"""
+        return self.overview_statistics(request)
+
+    @action(detail=False, methods=['get'])
+    def revenue(self, request):
+        """Legacy endpoint - chuyển hướng đến revenue_analytics"""
+        return self.revenue_analytics(request)
 
     @action(detail=True, methods=['patch'])
     def update_status(self, request, pk=None):

@@ -83,11 +83,37 @@ The application follows a structured food delivery model:
 - Order status follows a strict workflow with validation
 - Cart items automatically group by restaurant for ordering
 
+## Enhanced Statistics & Analytics System
+The application includes a comprehensive statistics and reporting system for restaurant owners:
+
+**Statistics Service:**
+- `foodspots/statistics.py` - Core analytics service with business intelligence calculations
+- Comprehensive metrics: revenue, customer behavior, food performance, operational efficiency
+- Time-based analytics with flexible period filtering (day/week/month)
+- Performance optimized with database indexes and query optimization
+
+**Statistics API Endpoints:**
+- `/api/orders/overview_statistics/` - Dashboard overview with KPIs
+- `/api/orders/revenue_analytics/` - Detailed revenue analysis with time series
+- `/api/orders/food_analytics/` - Food performance and sales analytics
+- `/api/orders/customer_analytics/` - Customer segmentation and behavior analysis
+- `/api/orders/operational_analytics/` - Operational efficiency metrics
+- `/api/orders/financial_summary/` - Comprehensive financial reporting
+- `/api/orders/export_report/` - Data export in CSV/JSON formats
+
+**Performance Features:**
+- Multi-level caching (5-30 minutes based on endpoint)
+- Database indexes for query optimization
+- Efficient aggregation queries
+- Export functionality for business reporting
+
 ## File Structure
 - `FoodspotServer/settings.py` - Main Django configuration
 - `foodspots/` - Main application with models, views, serializers
-- `foodspots/models.py` - All database models
-- `foodspots/views.py` - API views and business logic
+- `foodspots/models.py` - All database models with performance indexes
+- `foodspots/views.py` - API views, business logic, and statistics endpoints
+- `foodspots/statistics.py` - Analytics service for business intelligence
 - `foodspots/urls.py` - URL routing and API endpoints
 - `foodspots/permissions.py` - Custom permission classes
 - `foodspots/serializers.py` - DRF serializers for API responses
+- `foodspots/STATISTICS_API.md` - Comprehensive API documentation for statistics

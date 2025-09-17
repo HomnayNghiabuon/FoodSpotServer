@@ -110,6 +110,27 @@ class CustomizationOptionCreateUpdateSerializer(serializers.ModelSerializer):
         model = CustomizationOption
         fields = ('name', 'price_adjustment', 'display_order', 'is_available', 'customization')
 
+    def validate(self, attrs):
+        customization = attrs.get('customization')
+        name = attrs.get('name')
+
+        # Check for duplicate name within the same customization
+        if customization and name:
+            # For updates, exclude current instance
+            queryset = CustomizationOption.objects.filter(
+                customization=customization,
+                name=name
+            )
+            if self.instance:
+                queryset = queryset.exclude(pk=self.instance.pk)
+
+            if queryset.exists():
+                raise serializers.ValidationError({
+                    'name': f'Lựa chọn "{name}" đã tồn tại trong tùy chỉnh này'
+                })
+
+        return attrs
+
 class FoodCustomizationSerializer(serializers.ModelSerializer):
     options = CustomizationOptionSerializer(many=True, read_only=True)
     restaurant_name = serializers.CharField(source='restaurant.name', read_only=True)
