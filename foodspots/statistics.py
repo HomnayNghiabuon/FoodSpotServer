@@ -3,7 +3,7 @@ Statistics service for restaurant analytics and reporting
 """
 
 from django.db import models
-from django.db.models import Count, Sum, Avg, Q, F, Value
+from django.db.models import Count, Sum, Avg, Q, F, Value, DecimalField, IntegerField
 from django.db.models.functions import Extract, TruncDate, TruncWeek, TruncMonth, Coalesce
 from datetime import datetime, date, timedelta
 from decimal import Decimal
@@ -58,9 +58,18 @@ class RestaurantStatistics:
         """Get overview statistics for dashboard"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Fix timezone-aware date filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+
+        # Convert dates to timezone-aware datetimes
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         orders = Order.objects.filter(
             restaurant=self.restaurant,
-            created_at__date__range=[start_date, end_date]
+            created_at__gte=start_datetime,
+            created_at__lte=end_datetime
         )
 
         delivered_orders = orders.filter(status__name='DELIVERED')
@@ -69,17 +78,26 @@ class RestaurantStatistics:
         total_orders = orders.count()
         delivered_count = delivered_orders.count()
         total_revenue = delivered_orders.aggregate(
-            total=Coalesce(Sum('total_amount'), Value(0))
+            total=Coalesce(Sum('total_amount'), Value(0, output_field=DecimalField()))
         )['total']
 
-        # Order status breakdown
-        status_breakdown = orders.values('status__name').annotate(
+        # Order status breakdown - format for frontend
+        status_breakdown_raw = orders.values('status__name').annotate(
             count=Count('id')
         ).order_by('-count')
 
+        # Format for easier frontend consumption
+        status_breakdown = [
+            {
+                'status': item['status__name'],
+                'count': item['count']
+            }
+            for item in status_breakdown_raw
+        ]
+
         # Average order value
         avg_order_value = delivered_orders.aggregate(
-            avg=Coalesce(Avg('total_amount'), Value(0))
+            avg=Coalesce(Avg('total_amount'), Value(0, output_field=DecimalField()))
         )['avg']
 
         # Customer metrics
@@ -94,10 +112,11 @@ class RestaurantStatistics:
 
         prev_orders = Order.objects.filter(
             restaurant=self.restaurant,
-            created_at__date__range=[prev_start, prev_end]
+            created_at__gte=timezone.make_aware(datetime.combine(prev_start, time.min)),
+            created_at__lte=timezone.make_aware(datetime.combine(prev_end, time.max))
         )
         prev_revenue = prev_orders.filter(status__name='DELIVERED').aggregate(
-            total=Coalesce(Sum('total_amount'), Value(0))
+            total=Coalesce(Sum('total_amount'), Value(0, output_field=DecimalField()))
         )['total']
 
         revenue_growth = 0
@@ -131,10 +150,17 @@ class RestaurantStatistics:
         """Get detailed revenue analytics with time series data"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Setup timezone-aware datetime filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         orders = Order.objects.filter(
             restaurant=self.restaurant,
             status__name='DELIVERED',
-            created_at__date__range=[start_date, end_date]
+            created_at__gte=start_datetime,
+            created_at__lte=end_datetime
         )
 
         # Time series data
@@ -155,11 +181,13 @@ class RestaurantStatistics:
             avg_order_value=Avg('total_amount')
         ).order_by('period')
 
-        # Revenue by payment method
-        payment_breakdown = orders.values('payment_method').annotate(
+        # Revenue by payment method - format for frontend
+        payment_breakdown_raw = orders.values('payment_method').annotate(
             revenue=Sum('total_amount'),
             count=Count('id')
         ).order_by('-revenue')
+
+        total_revenue_for_percentage = orders.aggregate(Sum('total_amount'))['total_amount__sum'] or 1
 
         # Revenue by time of day (hours)
         hourly_revenue = orders.annotate(
@@ -184,9 +212,9 @@ class RestaurantStatistics:
                     'payment_method': item['payment_method'],
                     'revenue': float(item['revenue']),
                     'count': item['count'],
-                    'percentage': round((float(item['revenue']) / float(orders.aggregate(Sum('total_amount'))['total_amount__sum'] or 1)) * 100, 2)
+                    'percentage': round((float(item['revenue']) / float(total_revenue_for_percentage)) * 100, 2)
                 }
-                for item in payment_breakdown
+                for item in payment_breakdown_raw
             ],
             'hourly_revenue': [
                 {
@@ -207,11 +235,18 @@ class RestaurantStatistics:
         """Get food performance analytics"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Setup timezone-aware datetime filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         # Top selling foods
         top_foods = OrderDetail.objects.filter(
             order__restaurant=self.restaurant,
             order__status__name='DELIVERED',
-            order__created_at__date__range=[start_date, end_date]
+            order__created_at__gte=start_datetime,
+            order__created_at__lte=end_datetime
         ).values('food_name').annotate(
             total_quantity=Sum('quantity'),
             total_revenue=Sum('subtotal'),
@@ -222,7 +257,8 @@ class RestaurantStatistics:
         category_performance = OrderDetail.objects.filter(
             order__restaurant=self.restaurant,
             order__status__name='DELIVERED',
-            order__created_at__date__range=[start_date, end_date]
+            order__created_at__gte=start_datetime,
+            order__created_at__lte=end_datetime
         ).values(
             category_name=F('order__details__food_name')  # This would need adjustment based on your food categorization
         ).annotate(
@@ -231,25 +267,30 @@ class RestaurantStatistics:
         ).order_by('-total_revenue')
 
         # Low performing foods (foods with low sales)
-        low_performing = Food.objects.filter(
-            restaurant=self.restaurant,
-            is_available=True
-        ).annotate(
-            sales_count=Count(
-                'orderdetail',
-                filter=Q(
-                    orderdetail__order__status__name='DELIVERED',
-                    orderdetail__order__created_at__date__range=[start_date, end_date]
-                )
-            ),
-            total_revenue=Sum(
-                'orderdetail__subtotal',
-                filter=Q(
-                    orderdetail__order__status__name='DELIVERED',
-                    orderdetail__order__created_at__date__range=[start_date, end_date]
-                )
+        # Since OrderDetail only stores food_name as string, we need to query differently
+        all_foods = Food.objects.filter(restaurant=self.restaurant, is_available=True)
+        low_performing = []
+
+        for food in all_foods:
+            order_details = OrderDetail.objects.filter(
+                order__restaurant=self.restaurant,
+                order__status__name='DELIVERED',
+                order__created_at__gte=start_datetime,
+                order__created_at__lte=end_datetime,
+                food_name=food.name
             )
-        ).filter(sales_count__lt=5).order_by('sales_count')[:10]
+            sales_count = order_details.aggregate(total=Sum('quantity'))['total'] or 0
+            total_revenue = order_details.aggregate(total=Sum('subtotal'))['total'] or 0
+
+            if sales_count < 5:
+                low_performing.append({
+                    'food_name': food.name,
+                    'sales_count': sales_count,
+                    'total_revenue': float(total_revenue)
+                })
+
+        # Sort by sales count and limit to 10
+        low_performing = sorted(low_performing, key=lambda x: x['sales_count'])[:10]
 
         return {
             'top_foods': [
@@ -262,16 +303,7 @@ class RestaurantStatistics:
                 }
                 for item in top_foods
             ],
-            'low_performing': [
-                {
-                    'food_name': food.name,
-                    'sales_count': food.sales_count,
-                    'total_revenue': float(food.total_revenue or 0),
-                    'base_price': float(food.base_price),
-                    'is_available': food.is_available
-                }
-                for food in low_performing
-            ],
+            'low_performing': low_performing,
             'period': {
                 'start_date': start_date.isoformat(),
                 'end_date': end_date.isoformat()
@@ -282,9 +314,24 @@ class RestaurantStatistics:
         """Get customer behavior analytics"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Setup timezone-aware datetime filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
+        # Fix timezone-aware date filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+
+        # Convert dates to timezone-aware datetimes
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         orders = Order.objects.filter(
             restaurant=self.restaurant,
-            created_at__date__range=[start_date, end_date]
+            created_at__gte=start_datetime,
+            created_at__lte=end_datetime
         )
 
         # Customer segmentation
@@ -310,7 +357,8 @@ class RestaurantStatistics:
         ).annotate(
             customer_first_order=models.Min('customer__orders__created_at')
         ).filter(
-            customer_first_order__date__range=[start_date, end_date]
+            customer_first_order__gte=start_datetime,
+            customer_first_order__lte=end_datetime
         ).annotate(
             date=TruncDate('customer_first_order')
         ).values('date').annotate(
@@ -330,14 +378,14 @@ class RestaurantStatistics:
                     'total_orders': item['total_orders'],
                     'total_spent': float(item['total_spent']),
                     'avg_order_value': float(item['avg_order_value']),
-                    'first_order': item['first_order'].isoformat(),
-                    'last_order': item['last_order'].isoformat()
+                    'first_order': item['first_order'].isoformat() if item['first_order'] else None,
+                    'last_order': item['last_order'].isoformat() if item['last_order'] else None
                 }
                 for item in top_customers
             ],
             'acquisition_trend': [
                 {
-                    'date': item['date'].isoformat(),
+                    'date': item['date'].isoformat() if item['date'] else None,
                     'new_customers': item['new_customers']
                 }
                 for item in new_customer_trend
@@ -352,9 +400,24 @@ class RestaurantStatistics:
         """Get operational metrics and efficiency analytics"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Setup timezone-aware datetime filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
+        # Fix timezone-aware date filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+
+        # Convert dates to timezone-aware datetimes
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         orders = Order.objects.filter(
             restaurant=self.restaurant,
-            created_at__date__range=[start_date, end_date]
+            created_at__gte=start_datetime,
+            created_at__lte=end_datetime
         )
 
         # Order status funnel
@@ -422,10 +485,17 @@ class RestaurantStatistics:
         """Get comprehensive financial summary"""
         start_date, end_date = self._get_date_range(period_type, **kwargs)
 
+        # Setup timezone-aware datetime filtering
+        from django.utils import timezone
+        from datetime import datetime, time
+        start_datetime = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_datetime = timezone.make_aware(datetime.combine(end_date, time.max))
+
         delivered_orders = Order.objects.filter(
             restaurant=self.restaurant,
             status__name='DELIVERED',
-            created_at__date__range=[start_date, end_date]
+            created_at__gte=start_datetime,
+            created_at__lte=end_datetime
         )
 
         # Revenue breakdown

@@ -454,6 +454,78 @@ class FoodViewSet(viewsets.ModelViewSet):
             serializer = FoodCustomizationAssignmentSerializer(assignments, many=True)
             return Response(serializer.data)
 
+    @action(detail=False, methods=['get'], url_path='top-selling')
+    def top_selling(self, request):
+        """Top món ăn bán chạy cho analytics dashboard"""
+        from datetime import date, datetime, timedelta
+        from django.db.models import Sum, Count
+
+        # Get query parameters
+        start_date_param = request.query_params.get('start_date')
+        end_date_param = request.query_params.get('end_date')
+        limit = min(int(request.query_params.get('limit', 10)), 50)  # Max 50 items
+        restaurant_id = request.query_params.get('restaurant_id')
+
+        # Parse dates
+        try:
+            if start_date_param and end_date_param:
+                start_date = datetime.strptime(start_date_param, '%Y-%m-%d').date()
+                end_date = datetime.strptime(end_date_param, '%Y-%m-%d').date()
+            else:
+                # Default to last 30 days
+                end_date = date.today()
+                start_date = end_date - timedelta(days=29)
+        except ValueError:
+            return Response(
+                {'error': 'Định dạng ngày không hợp lệ. Sử dụng YYYY-MM-DD'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Base queryset for order details
+        order_details = OrderDetail.objects.filter(
+            order__status__name='DELIVERED',
+            order__created_at__date__range=[start_date, end_date]
+        )
+
+        # Filter by restaurant if provided
+        if restaurant_id:
+            try:
+                restaurant_id = int(restaurant_id)
+                order_details = order_details.filter(order__restaurant_id=restaurant_id)
+            except (ValueError, TypeError):
+                return Response(
+                    {'error': 'Restaurant ID không hợp lệ'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        # Get top selling foods
+        top_foods = order_details.values('food_name').annotate(
+            total_quantity=Sum('quantity'),
+            total_revenue=Sum('subtotal'),
+            order_count=Count('order', distinct=True)
+        ).order_by('-total_quantity')[:limit]
+
+        # Format response
+        result = []
+        for food in top_foods:
+            avg_price = float(food['total_revenue'] / food['total_quantity']) if food['total_quantity'] > 0 else 0
+            result.append({
+                'food_name': food['food_name'],
+                'total_quantity': food['total_quantity'],
+                'total_revenue': float(food['total_revenue']),
+                'order_count': food['order_count'],
+                'avg_price_per_unit': round(avg_price, 2)
+            })
+
+        return Response({
+            'top_foods': result,
+            'period': {
+                'start_date': start_date.isoformat(),
+                'end_date': end_date.isoformat()
+            },
+            'total_items': len(result)
+        })
+
 
 class FoodCustomizationViewSet(viewsets.ModelViewSet):
     """API cho FoodCustomization - CRUD cho restaurant owner"""
@@ -764,17 +836,42 @@ class OrderViewSet(viewsets.ModelViewSet):
     """API cho Order - FIXED để hỗ trợ restaurant owner"""
     serializer_class = OrderSerializer
     filter_backends = [DjangoFilterBackend, OrderingFilter]
-    filterset_fields = ['status', 'payment_method']
+    filterset_fields = ['payment_method']
     ordering = ['-created_at']
 
     def filter_queryset(self, queryset):
         """Custom filter để xử lý multiple status values"""
+        # Áp dụng tất cả filter backend khác trước
         queryset = super().filter_queryset(queryset)
 
-        # Xử lý multiple status values
+        # Xử lý custom status filtering
         status_values = self.request.query_params.getlist('status')
         if status_values:
-            queryset = queryset.filter(status__in=status_values)
+            # Convert string status names to OrderStatus IDs
+            valid_status_ids = []
+            for status_name in status_values:
+                # Skip empty values
+                if not status_name or not status_name.strip():
+                    continue
+
+                status_name = status_name.strip()
+                try:
+                    # Try to get OrderStatus by name first
+                    status_obj = OrderStatus.objects.get(name=status_name)
+                    valid_status_ids.append(status_obj.id)
+                except OrderStatus.DoesNotExist:
+                    # If not found by name, try as integer ID
+                    try:
+                        status_id = int(status_name)
+                        if OrderStatus.objects.filter(id=status_id).exists():
+                            valid_status_ids.append(status_id)
+                    except (ValueError, TypeError):
+                        # Skip invalid values
+                        continue
+
+            # Apply status filter if we have valid IDs
+            if valid_status_ids:
+                queryset = queryset.filter(status_id__in=valid_status_ids)
 
         return queryset
 
