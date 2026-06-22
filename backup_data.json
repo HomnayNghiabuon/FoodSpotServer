@@ -1,1 +1,0 @@
-[{"model": "foodspots.role", "pk": 1, "fields": {"name": "CUSTOMER", "description": "Khách hàng"}}, {"model": "foodspots.role", "pk": 2, "fields": {"name": "RESTAURANT_OWNER", "description": 
